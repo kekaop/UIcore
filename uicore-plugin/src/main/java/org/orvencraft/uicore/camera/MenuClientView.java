@@ -25,7 +25,7 @@ import java.util.function.Consumer;
 /** Viewer-local camera, independent of the server's entity tracking and region migrations. */
 public final class MenuClientView {
    private static final AtomicInteger IDS = new AtomicInteger(-2_000_000_000);
-   private static final int SHARED_FLAGS_INDEX = 0, INVISIBLE_FLAG = 0x20;
+   private static final int SPECTATOR = 3;
    private final int cameraId = IDS.getAndIncrement(), receiverId = IDS.getAndIncrement();
    private final UUID cameraUuid = UUID.randomUUID(), receiverUuid = UUID.randomUUID();
    private final Consumer<List<PacketWrapper<?>>> output;
@@ -33,19 +33,13 @@ public final class MenuClientView {
    private final Set<Integer> knownVisuals = ConcurrentHashMap.newKeySet();
    private volatile boolean synchronizedFrames;
    private volatile boolean closed;
-   private final boolean digging;
    private final WrapperPlayServerPlayerAbilities diggingAbilities;
-   private final int playerId;
-   private byte playerFlags;
 
-   public MenuClientView(Consumer<List<PacketWrapper<?>>> output) { this(output, false, 0, (byte) 0, null); }
-   public MenuClientView(Consumer<List<PacketWrapper<?>>> output, boolean digging, int playerId, byte playerFlags,
-                         WrapperPlayServerPlayerAbilities diggingAbilities) {
+   public MenuClientView(Consumer<List<PacketWrapper<?>>> output) { this(output, null); }
+
+   public MenuClientView(Consumer<List<PacketWrapper<?>>> output, WrapperPlayServerPlayerAbilities diggingAbilities) {
       this.output = output;
-      this.digging = digging;
       this.diggingAbilities = diggingAbilities;
-      this.playerId = playerId;
-      this.playerFlags = playerFlags;
    }
 
    public boolean acceptsClick(UUID target) { return !closed && receiverUuid.equals(target); }
@@ -53,24 +47,24 @@ public final class MenuClientView {
    // carrier or another nearby entity. UI picking uses our committed cursor frame.
    public boolean acceptsEntityClick() { return !closed; }
 
-   public synchronized void open(CameraPose pose) {
+   public void open(CameraPose pose) { open(pose, null); }
+
+   public void open(CameraPose pose, MenuClientView previous) {
       var packets = new ArrayList<PacketWrapper<?>>();
       packets.add(spawn(cameraId, cameraUuid, EntityTypes.ITEM_DISPLAY, pose));
       packets.add(interpolation(cameraId));
       // The vanilla spectator client sends a spectate request on left click only when
       // its ray hits an entity. Enclose the viewpoint in a non-rendered Interaction.
-      if (!digging) packets.add(spawn(receiverId, receiverUuid, EntityTypes.INTERACTION, receiverPose(pose)));
-      if (!digging) packets.add(new WrapperPlayServerEntityMetadata(receiverId, List.of(
+      if (diggingAbilities == null) packets.add(spawn(receiverId, receiverUuid, EntityTypes.INTERACTION, receiverPose(pose)));
+      if (diggingAbilities == null) packets.add(new WrapperPlayServerEntityMetadata(receiverId, List.of(
          new EntityData<>(8, EntityDataTypes.FLOAT, 16.0F),
          new EntityData<>(9, EntityDataTypes.FLOAT, 2.0F),
          new EntityData<>(10, EntityDataTypes.BOOLEAN, true))));
-      // Vanilla renders the empty first-person arm unless the local player is invisible.
-      if (digging) packets.add(new WrapperPlayServerEntityMetadata(playerId, List.of(hiddenPlayerFlags())));
-      // On 26.x Creative hides experience while the abilities packet keeps timed mining.
-      int clientMode = diggingAbilities != null ? 1 : digging ? 0 : 3;
-      packets.add(new WrapperPlayServerChangeGameState(WrapperPlayServerChangeGameState.Reason.CHANGE_GAME_MODE, clientMode));
+      packets.add(new WrapperPlayServerChangeGameState(WrapperPlayServerChangeGameState.Reason.CHANGE_GAME_MODE, SPECTATOR));
       if (diggingAbilities != null) packets.add(diggingAbilities);
       packets.add(new WrapperPlayServerCamera(cameraId));
+      // Remove the previous view after the switch, without briefly showing the gameplay HUD.
+      if (previous != null) packets.add(previous.retire());
       send(packets);
    }
 
@@ -99,22 +93,23 @@ public final class MenuClientView {
          }
       });
       packets.add(teleport(cameraId, camera));
-      if (!digging) packets.add(teleport(receiverId, receiverPose(camera)));
+      if (diggingAbilities == null) packets.add(teleport(receiverId, receiverPose(camera)));
       send(packets);
    }
 
    public synchronized void close(int playerId, int gameMode) {
       if (closed) return;
+      output.accept(List.of(new WrapperPlayServerCamera(playerId),
+         new WrapperPlayServerChangeGameState(WrapperPlayServerChangeGameState.Reason.CHANGE_GAME_MODE, gameMode), retire()));
+   }
+
+   private synchronized WrapperPlayServerDestroyEntities retire() {
       closed = true;
-      var packets = new ArrayList<PacketWrapper<?>>();
-      packets.add(new WrapperPlayServerCamera(playerId));
-      packets.add(new WrapperPlayServerChangeGameState(WrapperPlayServerChangeGameState.Reason.CHANGE_GAME_MODE, gameMode));
-      if (digging) packets.add(new WrapperPlayServerEntityMetadata(playerId, List.of(sharedFlags(playerFlags))));
       int[] removed = java.util.stream.IntStream.concat(visuals.stream().mapToInt(Integer::intValue),
          java.util.stream.IntStream.of(cameraId, receiverId)).toArray();
-      packets.add(new WrapperPlayServerDestroyEntities(removed));
-      output.accept(List.copyOf(packets));
-      visuals.clear(); knownVisuals.clear();
+      visuals.clear();
+      knownVisuals.clear();
+      return new WrapperPlayServerDestroyEntities(removed);
    }
 
    /** Runs on the packet thread; uses immutable values/IDs, never Bukkit entity access. */
@@ -131,12 +126,12 @@ public final class MenuClientView {
             if (diggingAbilities != null) {
                event.setCancelled(true);
             } else {
-               packet.setValue(digging ? 0 : 3); event.markForReEncode(true);
+               packet.setValue(SPECTATOR); event.markForReEncode(true);
             }
          }
       } else if (diggingAbilities != null && type == Server.PLAYER_ABILITIES) {
          var packet = new WrapperPlayServerPlayerAbilities(event);
-         packet.setInCreativeMode(false);
+         packet.setInCreativeMode(true);
          event.markForReEncode(true);
       } else if (synchronizedFrames && type == Server.PLAYER_POSITION_AND_LOOK) {
          var packet = new WrapperPlayServerPlayerPositionAndLook(event);
@@ -154,11 +149,9 @@ public final class MenuClientView {
       } else if (synchronizedFrames && type == Server.SPAWN_ENTITY) {
          int id = new WrapperPlayServerSpawnEntity(event).getEntityId();
          if (visuals.contains(id) && !knownVisuals.add(id)) event.setCancelled(true);
-      } else if (type == Server.ENTITY_METADATA && (digging || synchronizedFrames)) {
+      } else if (synchronizedFrames && type == Server.ENTITY_METADATA) {
          var packet = new WrapperPlayServerEntityMetadata(event);
-         if (digging && packet.getEntityId() == playerId) {
-            filterPlayerFlags(event, packet);
-         } else if (synchronizedFrames && visuals.contains(packet.getEntityId())) {
+         if (visuals.contains(packet.getEntityId())) {
             var data = new ArrayList<>(packet.getEntityMetadata());
             data.removeIf(entry -> entry.getIndex() == 10);
             data.add(new EntityData<>(10, EntityDataTypes.INT, 1));
@@ -170,35 +163,6 @@ public final class MenuClientView {
       }
    }
 
-   private synchronized void filterPlayerFlags(PacketSendEvent event, WrapperPlayServerEntityMetadata packet) {
-      if (closed) return;
-      var data = new ArrayList<>(packet.getEntityMetadata());
-      for (int i = 0; i < data.size(); i++) {
-         var entry = data.get(i);
-         if (entry.getIndex() == SHARED_FLAGS_INDEX && entry.getValue() instanceof Byte flags) {
-            playerFlags = flags;
-            data.set(i, hiddenPlayerFlags());
-            packet.setEntityMetadata(data);
-            event.markForReEncode(true);
-            return;
-         }
-      }
-   }
-
-   public static byte readPlayerFlags(List<EntityData<?>> metadata) {
-      for (var entry : metadata) {
-         if (entry.getIndex() == SHARED_FLAGS_INDEX && entry.getValue() instanceof Byte flags) return flags;
-      }
-      return 0;
-   }
-
-   private EntityData<Byte> hiddenPlayerFlags() {
-      return sharedFlags((byte) (playerFlags | INVISIBLE_FLAG));
-   }
-
-   private static EntityData<Byte> sharedFlags(byte flags) {
-      return new EntityData<>(SHARED_FLAGS_INDEX, EntityDataTypes.BYTE, flags);
-   }
 
    private int movementEntityId(PacketSendEvent event) {
       var type = event.getPacketType();

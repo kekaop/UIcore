@@ -12,6 +12,7 @@ import org.orvencraft.uicore.camera.MenuCameraGeometry;
 import org.orvencraft.uicore.camera.MenuCameraFrame;
 import org.orvencraft.uicore.camera.MenuCursorInput;
 import org.orvencraft.uicore.camera.MenuClientView;
+import org.orvencraft.uicore.camera.SpectatorDragInput;
 import org.orvencraft.uicore.cutscene.CutsceneManager;
 import org.orvencraft.uicore.cutscene.config.CutsceneConfigLoader;
 import org.orvencraft.uicore.cutscene.model.CameraPose;
@@ -53,8 +54,14 @@ import com.github.retrooper.packetevents.event.PacketSendEvent;
 import com.github.retrooper.packetevents.netty.channel.ChannelHelper;
 import com.github.retrooper.packetevents.protocol.packettype.PacketType.Play.Client;
 import com.github.retrooper.packetevents.protocol.packettype.PacketType.Play.Server;
+import com.github.retrooper.packetevents.protocol.world.states.WrappedBlockState;
+import com.github.retrooper.packetevents.protocol.world.states.type.StateTypes;
+import com.github.retrooper.packetevents.wrapper.play.client.WrapperPlayClientAnimation;
 import com.github.retrooper.packetevents.wrapper.play.client.WrapperPlayClientHeldItemChange;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerAcknowledgeBlockChanges;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerBlockChange;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerHeldItemChange;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerMultiBlockChange;
 import com.github.retrooper.packetevents.wrapper.play.client.WrapperPlayClientPlayerPositionAndRotation;
 import com.github.retrooper.packetevents.wrapper.play.client.WrapperPlayClientPlayerRotation;
 import com.github.retrooper.packetevents.wrapper.play.client.WrapperPlayClientSpectate;
@@ -3820,31 +3827,30 @@ public class UIcorePlugin extends JavaPlugin {
       closeDiggingInput(var1);
       try {
          if (var2 != var1) {
-            MenuClientView previous = menuClientViews.remove(var1.getUniqueId());
-            if (previous != null) previous.close(var1.getEntityId(), var1.getGameMode().getValue());
             var user = PacketEvents.getAPI().getPlayerManager().getUser(var1);
-            boolean digging = isBlockDiggingMenu(var1);
-            byte playerFlags = digging ? MenuClientView.readPlayerFlags(
-               io.github.retrooper.packetevents.util.SpigotConversionUtil.getEntityMetadata(var1)) : 0;
             var clientVersion = user.getClientVersion();
-            var diggingAbilities = digging && clientVersion != null && clientVersion.isNewerThanOrEquals(
-               com.github.retrooper.packetevents.protocol.player.ClientVersion.V_26_1)
+            boolean digging = isBlockDiggingMenu(var1) && clientVersion != null && clientVersion.isNewerThanOrEquals(
+               com.github.retrooper.packetevents.protocol.player.ClientVersion.V_1_21_5);
+            // These clients continue mining on held attack ticks when instant build is set, even in spectator.
+            var diggingAbilities = digging
                ? new com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerPlayerAbilities(
-                  false, false, false, false, var1.getFlySpeed() / 2f, var1.getWalkSpeed() / 2f)
+                  false, false, false, true, var1.getFlySpeed() / 2f, var1.getWalkSpeed() / 2f)
                : null;
             var clientView = new MenuClientView(packets -> ChannelHelper.runInEventLoop(user.getChannel(), () -> {
                user.writePacketSilently(new WrapperPlayServerBundle());
                packets.forEach(user::writePacketSilently);
                user.writePacketSilently(new WrapperPlayServerBundle());
                user.flushPackets();
-            }), digging, var1.getEntityId(), playerFlags, diggingAbilities);
-            menuClientViews.put(var1.getUniqueId(), clientView);
+            }), diggingAbilities);
             Location eye = ((org.bukkit.entity.LivingEntity)var2).getEyeLocation();
-            // The physical camera carrier would intercept the survival client's block ray.
-            if (digging) var1.hideEntity(this, var2);
-            else var1.showEntity(this, var2);
-            clientView.open(cameraPose(eye));
-            openDiggingInput(var1, eye);
+            if (digging) {
+               var1.hideEntity(this, var2);
+               openDiggingInput(var1, eye);
+            } else {
+               var1.showEntity(this, var2);
+            }
+            MenuClientView previous = menuClientViews.put(var1.getUniqueId(), clientView);
+            clientView.open(cameraPose(eye), previous);
             return;
          }
          WrapperPlayServerCamera var3 = new WrapperPlayServerCamera(var2.getEntityId());
@@ -4642,9 +4648,9 @@ public class UIcorePlugin extends JavaPlugin {
       return getLayoutForPlayer(player, view == null ? display.getCustomName() : view.names.get(display));
    }
 
-   private record DigInput(boolean start, int sequence) {}
    private record DiggingInput(Location location, com.github.retrooper.packetevents.util.Vector3i position,
-      long generation, java.util.concurrent.ArrayBlockingQueue<DigInput> queue, java.util.concurrent.atomic.AtomicBoolean overflow) {}
+      long generation, SpectatorDragInput buttons, java.util.concurrent.ArrayBlockingQueue<Boolean> queue,
+      java.util.concurrent.atomic.AtomicBoolean overflow) {}
    private final Map<UUID, DiggingInput> diggingInputs = new ConcurrentHashMap<>();
    private boolean hasHierarchy(Player player) {
       String menu = getCurrentPlayerMenu(player);
@@ -4655,17 +4661,37 @@ public class UIcorePlugin extends JavaPlugin {
       Section section = getRuntimeSection(player, getCurrentPlayerMenu(player));
       return section != null && section.dragInput.equals("block-digging");
    }
-   // shortcut: fixed-block input supports stationary menus; extend targeting after vanilla camera tests.
    private void openDiggingInput(Player player, Location eye) {
-      if (!isBlockDiggingMenu(player)) return;
-      Location projected = eye.clone().add(eye.getDirection().multiply(2));
-      Location location = new Location(eye.getWorld(), projected.getBlockX(), projected.getBlockY(), projected.getBlockZ());
+      // Offset from the eye so a camera exactly on a block boundary targets the cell it faces.
+      Location rayStart = eye.clone().add(eye.getDirection().multiply(0.01));
+      Location location = new Location(eye.getWorld(), rayStart.getBlockX(), rayStart.getBlockY(), rayStart.getBlockZ());
       if (!Bukkit.isOwnedByCurrentRegion(location)) throw new IllegalStateException("Drag input block is outside the player's region");
       var position = new com.github.retrooper.packetevents.util.Vector3i(location.getBlockX(), location.getBlockY(), location.getBlockZ());
       diggingInputs.put(player.getUniqueId(), new DiggingInput(location, position, getMenuSessionGeneration(player),
-         new java.util.concurrent.ArrayBlockingQueue<>(32), new java.util.concurrent.atomic.AtomicBoolean()));
+         new SpectatorDragInput(), new java.util.concurrent.ArrayBlockingQueue<>(32), new java.util.concurrent.atomic.AtomicBoolean()));
       player.sendBlockChange(location, Material.BARRIER.createBlockData());
    }
+
+   private void keepDiggingBlock(PacketSendEvent event, DiggingInput input) {
+      if (event.getPacketType() == Server.BLOCK_CHANGE) {
+         var packet = new WrapperPlayServerBlockChange(event);
+         if (input.position().equals(packet.getBlockPosition())) {
+            packet.setBlockState(WrappedBlockState.getDefaultState(StateTypes.BARRIER));
+            event.markForReEncode(true);
+         }
+      } else if (event.getPacketType() == Server.MULTI_BLOCK_CHANGE) {
+         var packet = new WrapperPlayServerMultiBlockChange(event);
+         var pos = input.position();
+         for (var block : packet.getBlocks()) {
+            if (block.getX() == pos.getX() && block.getY() == pos.getY() && block.getZ() == pos.getZ()) {
+               block.setBlockState(WrappedBlockState.getDefaultState(StateTypes.BARRIER));
+               event.markForReEncode(true);
+               break;
+            }
+         }
+      }
+   }
+
    private void closeDiggingInput(Player player) {
       DiggingInput input = diggingInputs.remove(player.getUniqueId());
       if (input == null || !player.isOnline() || !player.getWorld().equals(input.location().getWorld())) return;
@@ -4684,11 +4710,9 @@ public class UIcorePlugin extends JavaPlugin {
       if (!isMenuSessionCurrent(player, input.generation())) { closeDiggingInput(player); return; }
       if (input.overflow().getAndSet(false)) { input.queue().clear(); finishDrag(player, true); }
       for (int i = 0; i < 32; i++) {
-         DigInput action = input.queue().poll();
-         if (action == null) break;
-         PacketEvents.getAPI().getPlayerManager().sendPacket(player,
-            new com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerAcknowledgeBlockChanges(action.sequence()));
-         if (action.start()) {
+         Boolean pressed = input.queue().poll();
+         if (pressed == null) break;
+         if (pressed) {
             if (!dragGestures.containsKey(player.getUniqueId())) handleCursorClick(player);
          } else { tickDrag(player); finishDrag(player, false); }
          if (!isMenuSessionCurrent(player, input.generation())) break;
@@ -4957,6 +4981,8 @@ public class UIcorePlugin extends JavaPlugin {
       this.menuPacketListener = new PacketListenerAbstract(PacketListenerPriority.LOWEST) {
          @Override public void onPacketSend(PacketSendEvent event) {
             if (!(event.getPlayer() instanceof Player player)) return;
+            DiggingInput digging = diggingInputs.get(player.getUniqueId());
+            if (digging != null) keepDiggingBlock(event, digging);
             if (event.getPacketType() == Server.HELD_ITEM_CHANGE) {
                ZoomState zoom = menuZooms.get(player.getUniqueId());
                if (zoom != null) zoom.clientSlot.set(new WrapperPlayServerHeldItemChange(event).getSlot());
@@ -4981,6 +5007,19 @@ public class UIcorePlugin extends JavaPlugin {
                return;
             }
             DiggingInput digging = diggingInputs.get(player.getUniqueId());
+            if (digging != null && event.getPacketType() == Client.CLIENT_TICK_END) {
+               var transition = digging.buttons().endTick();
+               if (transition != SpectatorDragInput.Transition.NONE
+                  && !digging.queue().offer(transition == SpectatorDragInput.Transition.PRESSED)) digging.overflow().set(true);
+               return;
+            }
+            if (digging != null && event.getPacketType() == Client.ANIMATION) {
+               event.setCancelled(true);
+               var animation = new WrapperPlayClientAnimation(event);
+               if (animation.getHand() == com.github.retrooper.packetevents.protocol.player.InteractionHand.MAIN_HAND)
+                  digging.buttons().swing();
+               return;
+            }
             if (digging != null && event.getPacketType() == Client.PLAYER_DIGGING) {
                event.setCancelled(true);
                var packet = new com.github.retrooper.packetevents.wrapper.play.client.WrapperPlayClientPlayerDigging(event);
@@ -4989,8 +5028,7 @@ public class UIcorePlugin extends JavaPlugin {
                   if (action == com.github.retrooper.packetevents.protocol.player.DiggingAction.START_DIGGING
                      || action == com.github.retrooper.packetevents.protocol.player.DiggingAction.CANCELLED_DIGGING
                      || action == com.github.retrooper.packetevents.protocol.player.DiggingAction.FINISHED_DIGGING) {
-                     if (!digging.queue().offer(new DigInput(action == com.github.retrooper.packetevents.protocol.player.DiggingAction.START_DIGGING, packet.getSequence())))
-                        digging.overflow().set(true);
+                     event.getUser().sendPacket(new WrapperPlayServerAcknowledgeBlockChanges(packet.getSequence()));
                   }
                }
                return;

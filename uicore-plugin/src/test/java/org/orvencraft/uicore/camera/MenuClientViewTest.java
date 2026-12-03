@@ -44,37 +44,49 @@ class MenuClientViewTest {
    }
    @AfterAll static void restoreProtocol() { PacketEvents.setAPI(previous); }
 
-   @Test void diggingModeUsesSurvivalWithoutAnEntityBlockingTheBlockRay() {
+   @Test void diggingModeKeepsTheSpectatorHudAndAnUnobstructedBlockRay() {
       List<List<PacketWrapper<?>>> sent = new ArrayList<>();
-      var view = new MenuClientView(sent::add, true, 42, (byte) 0x08, null);
-      view.open(POSE);
-      assertFalse(sent.get(0).stream().filter(WrapperPlayServerSpawnEntity.class::isInstance)
-         .map(WrapperPlayServerSpawnEntity.class::cast).anyMatch(p -> p.getEntityType() == EntityTypes.INTERACTION));
-      assertEquals(0f, sent.get(0).stream().filter(WrapperPlayServerChangeGameState.class::isInstance)
-         .map(WrapperPlayServerChangeGameState.class::cast).findFirst().orElseThrow().getValue());
-      var hiddenPlayer = sent.get(0).stream().filter(WrapperPlayServerEntityMetadata.class::isInstance)
-         .map(WrapperPlayServerEntityMetadata.class::cast).filter(packet -> packet.getEntityId() == 42).findFirst().orElseThrow();
-      assertEquals((byte) 0x28, MenuClientView.readPlayerFlags(hiddenPlayer.getEntityMetadata()));
-      view.close(42, 2);
-      assertEquals(2f, sent.get(1).stream().filter(WrapperPlayServerChangeGameState.class::isInstance)
-         .map(WrapperPlayServerChangeGameState.class::cast).findFirst().orElseThrow().getValue());
-      var restoredPlayer = sent.get(1).stream().filter(WrapperPlayServerEntityMetadata.class::isInstance)
-         .map(WrapperPlayServerEntityMetadata.class::cast).filter(packet -> packet.getEntityId() == 42).findFirst().orElseThrow();
-      assertEquals((byte) 0x08, MenuClientView.readPlayerFlags(restoredPlayer.getEntityMetadata()));
-   }
-
-   @Test void diggingModeCanHideExperienceWithoutGrantingCreativeAbilities() {
-      List<List<PacketWrapper<?>>> sent = new ArrayList<>();
-      var abilities = new WrapperPlayServerPlayerAbilities(false, false, false, false, 0.05f, 0.1f);
-      var view = new MenuClientView(sent::add, true, 42, (byte) 0, abilities);
+      var abilities = new WrapperPlayServerPlayerAbilities(false, false, false, true, 0.05f, 0.1f);
+      var view = new MenuClientView(sent::add, abilities);
       view.open(POSE);
       var packets = sent.get(0);
+      assertFalse(packets.stream().filter(WrapperPlayServerSpawnEntity.class::isInstance)
+         .map(WrapperPlayServerSpawnEntity.class::cast).anyMatch(p -> p.getEntityType() == EntityTypes.INTERACTION));
       var gameMode = packets.stream().filter(WrapperPlayServerChangeGameState.class::isInstance)
          .map(WrapperPlayServerChangeGameState.class::cast).findFirst().orElseThrow();
-      assertEquals(1f, gameMode.getValue());
+      assertEquals(3f, gameMode.getValue());
       assertSame(abilities, packets.get(packets.indexOf(gameMode) + 1));
-      assertFalse(abilities.isInCreativeMode());
+      assertTrue(abilities.isInCreativeMode());
       assertFalse(abilities.isFlightAllowed());
+      view.close(42, 2);
+      assertEquals(2f, ((WrapperPlayServerChangeGameState)sent.get(1).get(1)).getValue());
+   }
+
+   @Test void replacingAViewNeverRestoresTheGameplayModeBetweenCameras() {
+      List<List<PacketWrapper<?>>> sent = new ArrayList<>();
+      var previous = new MenuClientView(sent::add);
+      previous.open(POSE);
+      new MenuClientView(sent::add).open(POSE, previous);
+
+      assertEquals(2, sent.size(), "Retirement must be in the replacement frame");
+      var packets = sent.get(1);
+      assertEquals(List.of(3f), packets.stream().filter(WrapperPlayServerChangeGameState.class::isInstance)
+         .map(WrapperPlayServerChangeGameState.class::cast).map(WrapperPlayServerChangeGameState::getValue).toList());
+      assertInstanceOf(WrapperPlayServerCamera.class, packets.get(packets.size() - 2));
+      assertInstanceOf(WrapperPlayServerDestroyEntities.class, packets.get(packets.size() - 1));
+      assertFalse(previous.acceptsEntityClick());
+   }
+
+   @Test void sustainedSpectatorSwingsProduceOnePressAndOneRelease() {
+      var input = new SpectatorDragInput();
+      assertEquals(SpectatorDragInput.Transition.NONE, input.endTick());
+      input.swing();
+      assertEquals(SpectatorDragInput.Transition.PRESSED, input.endTick());
+      input.swing();
+      input.swing();
+      assertEquals(SpectatorDragInput.Transition.NONE, input.endTick());
+      assertEquals(SpectatorDragInput.Transition.RELEASED, input.endTick());
+      assertEquals(SpectatorDragInput.Transition.NONE, input.endTick());
    }
 
    @Test void spectatorClicksRemainAvailableUntilTheViewCloses() {
